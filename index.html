@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>課程前後測</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="firebase-config.js"></script>
+</head>
+<body>
+<header>
+  <h1 id="title">課程前後測</h1>
+  <div class="sub" id="phaseLabel"></div>
+</header>
+<div class="timer hidden" id="timer"></div>
+<main>
+  <div id="loading" class="card">載入中…</div>
+  <div id="error" class="msg err hidden"></div>
+
+  <!-- 步驟 1：配對碼 -->
+  <div id="stepId" class="card hidden">
+    <h2>開始作答前</h2>
+    <p class="muted">本測驗為匿名作答，只用來了解課程前後的學習變化，<b>不計入成績</b>。</p>
+    <label for="pairCode">配對碼（必填，英數字 4–20 碼）</label>
+    <input type="text" id="pairCode" placeholder="建議：手機末 4 碼＋生日月日，例如 56780312" autocomplete="off">
+    <p class="muted" id="pairHint">前測與後測請輸入<b>同一組</b>配對碼，請記下來！</p>
+    <div class="row">
+      <div>
+        <label for="grade">年級（選填）</label>
+        <select id="grade"><option value="">—</option><option>大一</option><option>大二</option><option>大三</option><option>大四</option><option>大五以上</option><option>研究生</option><option>其他</option></select>
+      </div>
+      <div>
+        <label for="college">學院（選填）</label>
+        <select id="college"><option value="">—</option><option>文學院</option><option>理學院</option><option>工學院</option><option>電機資訊學院</option><option>規劃與設計學院</option><option>管理學院</option><option>醫學院</option><option>社會科學院</option><option>生物科學與科技學院</option><option>其他</option></select>
+      </div>
+    </div>
+    <p style="margin-top:16px"><button id="startBtn">開始作答</button></p>
+  </div>
+
+  <!-- 步驟 2：作答 -->
+  <div id="stepQuiz" class="hidden">
+    <div class="card" id="questions"></div>
+    <div class="card">
+      <label>你對自己這次作答有多少把握？</label>
+      <div class="row" id="confRow"></div>
+      <p class="muted" id="progress"></p>
+      <button id="submitBtn">交卷</button>
+    </div>
+  </div>
+
+  <!-- 步驟 3：結果 -->
+  <div id="stepDone" class="hidden">
+    <div class="card" id="doneCard"></div>
+    <div class="card hidden" id="reviewCard"></div>
+  </div>
+</main>
+
+<script>
+const params = new URLSearchParams(location.search);
+const examId = params.get("exam");
+const phase = params.get("phase") === "post" ? "post" : "pre";
+let exam = null, startedAt = null, timerHandle = null;
+const $ = id => document.getElementById(id);
+const storeKey = () => `exam_${examId}_${phase}`;
+
+function save(obj) { try { localStorage.setItem(storeKey(), JSON.stringify(obj)); } catch (e) {} }
+function load() { try { return JSON.parse(localStorage.getItem(storeKey()) || "null"); } catch (e) { return null; } }
+function clearSaved() { try { localStorage.removeItem(storeKey()); } catch (e) {} }
+function showErr(t) { $("error").textContent = t; $("error").classList.remove("hidden"); }
+
+$("phaseLabel").textContent = phase === "pre" ? "前測（上課前）" : "後測（下課前）";
+
+async function init() {
+  if (!examId) { $("loading").classList.add("hidden"); showErr("網址缺少考卷代碼（?exam=…），請向老師確認連結。"); return; }
+  try {
+    await auth.signInAnonymously();
+    const snap = await db.collection("prepost_exams").doc(examId).get();
+    if (!snap.exists) throw new Error("找不到這份考卷，請確認連結是否完整。");
+    exam = snap.data();
+    document.title = exam.title;
+    $("title").textContent = exam.title;
+    $("loading").classList.add("hidden");
+    const saved = load();
+    if (saved && saved.submitted) { renderDone(saved.result); return; }
+    if (saved && saved.pairCode) {
+      $("pairCode").value = saved.pairCode; $("grade").value = saved.grade || ""; $("college").value = saved.college || "";
+      if (saved.started) { startQuiz(saved); return; }
+    }
+    $("stepId").classList.remove("hidden");
+  } catch (e) {
+    $("loading").classList.add("hidden"); showErr(e.message || String(e));
+  }
+}
+
+$("startBtn").onclick = () => {
+  const code = $("pairCode").value.trim();
+  if (!/^[A-Za-z0-9]{4,20}$/.test(code)) { showErr("配對碼需為 4–20 個英文字母或數字（不可有空白或符號）。"); return; }
+  $("error").classList.add("hidden");
+  const state = { pairCode: code, grade: $("grade").value, college: $("college").value,
+                  started: true, startedAt: Date.now(), answers: {}, confidence: "" };
+  save(state); startQuiz(state);
+};
+
+function startQuiz(state) {
+  startedAt = state.startedAt;
+  $("stepId").classList.add("hidden");
+  $("stepQuiz").classList.remove("hidden");
+  const box = $("questions");
+  box.innerHTML = exam.questions.map((q, i) => `
+    <div class="q">
+      <div class="stem">${i + 1}. ${escapeHtml(q.text)}</div>
+      ${["A", "B", "C", "D"].map(k => `
+        <label class="opt"><input type="radio" name="${q.id}" value="${k}" ${state.answers[q.id] === k ? "checked" : ""}>
+          <span>(${k}) ${escapeHtml(q.options[k])}</span></label>`).join("")}
+    </div>`).join("");
+  $("confRow").innerHTML = [1, 2, 3, 4, 5].map(n =>
+    `<label class="opt" style="justify-content:center"><input type="radio" name="conf" value="${n}" ${String(state.confidence) === String(n) ? "checked" : ""}> ${n}</label>`).join("")
+    + `<div class="muted" style="flex-basis:100%">1＝完全沒把握，5＝非常有把握</div>`;
+  box.onchange = $("confRow").onchange = () => {
+    const s = load() || state;
+    exam.questions.forEach(q => { const c = document.querySelector(`input[name="${q.id}"]:checked`); if (c) s.answers[q.id] = c.value; });
+    const cf = document.querySelector('input[name="conf"]:checked'); s.confidence = cf ? cf.value : "";
+    save(s); updateProgress(s);
+  };
+  updateProgress(state);
+  if (exam.timeLimitMin) startTimer();
+}
+
+function updateProgress(s) {
+  const n = Object.keys(s.answers).length;
+  $("progress").textContent = `已作答 ${n} / ${exam.questions.length} 題`;
+}
+
+function startTimer() {
+  $("timer").classList.remove("hidden");
+  const limit = exam.timeLimitMin * 60;
+  const tick = () => {
+    const used = Math.floor((Date.now() - startedAt) / 1000);
+    const left = limit - used;
+    $("timer").textContent = left >= 0
+      ? `建議作答時間剩 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`
+      : `已超過建議時間 ${Math.floor(-left / 60)} 分鐘，仍可交卷`;
+  };
+  tick(); timerHandle = setInterval(tick, 1000);
+}
+
+$("submitBtn").onclick = async () => {
+  const s = load();
+  const unanswered = exam.questions.filter(q => !s.answers[q.id]).length;
+  if (unanswered && !confirm(`還有 ${unanswered} 題沒作答，確定交卷？`)) return;
+  $("submitBtn").disabled = true; $("submitBtn").textContent = "送出中…";
+  const correct = {}; let score = 0;
+  exam.questions.forEach(q => { const ok = s.answers[q.id] === q.answer; correct[q.id] = ok; if (ok) score++; });
+  const doc = {
+    examId, phase, pairCode: s.pairCode, group: { grade: s.grade || "", college: s.college || "" },
+    answers: s.answers, correct, score, total: exam.questions.length,
+    confidence: s.confidence ? Number(s.confidence) : null,
+    durationSec: Math.round((Date.now() - s.startedAt) / 1000),
+    startedAt: new Date(s.startedAt), submittedAt: firebase.firestore.FieldValue.serverTimestamp(),
+    uid: auth.currentUser.uid
+  };
+  try {
+    await db.collection("prepost_responses").doc(`${examId}_${phase}_${s.pairCode}`).set(doc);
+    const result = { score, total: exam.questions.length, answers: s.answers };
+    save({ ...s, submitted: true, result });
+    clearInterval(timerHandle); $("timer").classList.add("hidden");
+    renderDone(result);
+  } catch (e) {
+    $("submitBtn").disabled = false; $("submitBtn").textContent = "交卷";
+    if (String(e.code || e.message).includes("permission")) {
+      showErr(`配對碼「${s.pairCode}」在這次${phase === "pre" ? "前測" : "後測"}已經交過卷了，每人只能交一次。若是打錯配對碼，請舉手告訴老師。`);
+    } else showErr("送出失敗，請確認網路後再按一次交卷：" + (e.message || e));
+  }
+};
+
+function renderDone(result) {
+  $("stepId").classList.add("hidden"); $("stepQuiz").classList.add("hidden");
+  $("stepDone").classList.remove("hidden");
+  if (phase === "pre") {
+    $("doneCard").innerHTML = `<h2>已送出，謝謝！</h2><p>前測不公布答案。請記住你的配對碼，下課前的後測要輸入同一組。</p>`;
+    return;
+  }
+  $("doneCard").innerHTML = `<h2>後測結果</h2><div class="score">${result.score} / ${result.total}</div>
+    <p class="muted" style="text-align:center">下方是每一題的正解與解析</p>`;
+  const rc = $("reviewCard"); rc.classList.remove("hidden");
+  rc.innerHTML = exam.questions.map((q, i) => `
+    <div class="q">
+      <div class="stem">${i + 1}. ${escapeHtml(q.text)}</div>
+      ${["A", "B", "C", "D"].map(k => {
+        const cls = k === q.answer ? "correct" : (result.answers[q.id] === k ? "wrong" : "");
+        const mark = k === q.answer ? " ✓ 正解" : (result.answers[q.id] === k ? " ✗ 你的答案" : "");
+        return `<div class="opt ${cls}"><span>(${k}) ${escapeHtml(q.options[k])}<b>${mark}</b></span></div>`;
+      }).join("")}
+      ${q.explain ? `<div class="explain">解析：${escapeHtml(q.explain)}</div>` : ""}
+    </div>`).join("");
+}
+
+init();
+</script>
+</body>
+</html>

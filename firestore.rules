@@ -1,0 +1,39 @@
+// ============================================================
+//  前後測平台的規則「片段」
+//  不要整份取代原本的規則！請把下面 ▼▼▼ 到 ▲▲▲ 之間的內容，
+//  貼進原本規則裡的
+//      match /databases/{database}/documents {
+//         ……原本的內容……
+//         ← 貼在這裡（最後一個 } 之前）
+//      }
+//  並把 your-email@example.com 改成你的教師帳號。
+//  如果原本的規則裡已經有 isTeacher() 函式，把這裡的函式改名為
+//  isPrepostTeacher()，下面兩處呼叫也一起改。
+// ============================================================
+
+    // ▼▼▼ 前後測平台 開始 ▼▼▼
+    function isTeacher() {
+      return request.auth != null
+        && request.auth.token.email != null
+        && request.auth.token.email.lower() in [
+          'your-email@example.com'
+        ];
+    }
+
+    match /prepost_exams/{examId} {
+      allow read: if request.auth != null;
+      allow create, update, delete: if isTeacher();
+    }
+
+    match /prepost_responses/{responseId} {
+      allow read, delete: if isTeacher();
+      allow update: if false;
+      allow create: if request.auth != null
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.phase in ['pre', 'post']
+        && request.resource.data.pairCode is string
+        && request.resource.data.pairCode.matches('^[A-Za-z0-9]{4,20}$')
+        && responseId == request.resource.data.examId + '_' + request.resource.data.phase + '_' + request.resource.data.pairCode
+        && exists(/databases/$(database)/documents/prepost_exams/$(request.resource.data.examId));
+    }
+    // ▲▲▲ 前後測平台 結束 ▲▲▲

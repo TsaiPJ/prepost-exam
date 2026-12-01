@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>教師後台｜考卷管理</title>
+<link rel="stylesheet" href="style.css">
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script src="firebase-config.js"></script>
+</head>
+<body>
+<header>
+  <h1>教師後台｜考卷管理</h1>
+  <div class="sub"><span id="who"></span> <a href="#" id="logout" class="hidden" style="color:#fff">登出</a></div>
+</header>
+<main>
+  <div id="msg" class="msg hidden"></div>
+
+  <!-- 登入 -->
+  <div id="loginCard" class="card hidden">
+    <h2>教師登入</h2>
+    <label>Email</label><input type="email" id="email">
+    <label>密碼</label><input type="password" id="password">
+    <p><button id="loginBtn">登入</button></p>
+  </div>
+
+  <!-- 考卷列表 -->
+  <div id="listCard" class="card hidden">
+    <div class="row"><h2 style="flex:3">我的考卷</h2><button id="newBtn" style="flex:0 0 auto">＋ 新增考卷</button></div>
+    <div id="examList" class="muted">載入中…</div>
+  </div>
+
+  <!-- 編輯器 -->
+  <div id="editCard" class="card hidden">
+    <h2 id="editTitle">新增考卷</h2>
+    <label>考卷標題</label><input type="text" id="exTitle" placeholder="例如：不說話的毛毛小幫手">
+    <label>建議作答時間（分鐘，填 0 代表不顯示計時）</label><input type="number" id="exTime" value="10" min="0">
+
+    <details style="margin-top:14px">
+      <summary><b>進階：貼上 JSON 快速匯入</b></summary>
+      <p class="muted">貼上題目陣列 <code>[{"text","options":{"A","B","C","D"},"answer","explain"}, …]</code>，或 <code>{"title", "timeLimitMin", "questions":[…]}</code>。匯入會<b>取代</b>目前的題目。</p>
+      <textarea id="jsonBox" style="min-height:160px;font-family:monospace;font-size:13px"></textarea>
+      <p><button class="secondary" id="importBtn">匯入</button></p>
+    </details>
+
+    <div id="qList"></div>
+    <p><button class="secondary" id="addQBtn">＋ 新增一題</button></p>
+    <div class="row">
+      <button id="saveBtn">儲存考卷</button>
+      <button class="secondary" id="cancelBtn">返回列表</button>
+    </div>
+    <div id="linksBox" class="hidden" style="margin-top:16px"></div>
+  </div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let editingId = null, questions = [];
+
+function flash(text, ok = true) {
+  const m = $("msg"); m.textContent = text; m.className = "msg " + (ok ? "ok" : "err");
+  clearTimeout(flash.t); flash.t = setTimeout(() => m.classList.add("hidden"), 6000);
+}
+function show(id) { ["loginCard", "listCard", "editCard"].forEach(c => $(c).classList.toggle("hidden", c !== id)); }
+
+auth.onAuthStateChanged(user => {
+  if (!user || user.isAnonymous) { $("who").textContent = ""; $("logout").classList.add("hidden"); show("loginCard"); return; }
+  if (!isTeacherEmail(user.email)) { flash(`${user.email} 不在教師名單中，請檢查 firebase-config.js 的 TEACHER_EMAILS。`, false); auth.signOut(); return; }
+  $("who").textContent = user.email; $("logout").classList.remove("hidden");
+  show("listCard"); loadList();
+});
+$("loginBtn").onclick = async () => {
+  try { await auth.signInWithEmailAndPassword($("email").value.trim(), $("password").value); }
+  catch (e) { flash("登入失敗：" + e.message, false); }
+};
+$("password").onkeydown = e => { if (e.key === "Enter") $("loginBtn").click(); };
+$("logout").onclick = e => { e.preventDefault(); auth.signOut(); };
+
+function links(id) {
+  const b = baseUrl();
+  return { pre: `${b}index.html?exam=${id}&phase=pre`, post: `${b}index.html?exam=${id}&phase=post`, result: `${b}admin.html?exam=${id}` };
+}
+function linkHtml(label, url) {
+  return `<div class="muted">${label}</div><div class="link-box"><input type="text" readonly value="${url}">
+    <button onclick="navigator.clipboard.writeText('${url}');this.textContent='已複製'">複製</button>
+    <button class="secondary" onclick="window.open('${url}')">開啟</button></div>`;
+}
+
+async function loadList() {
+  try {
+    const snap = await db.collection("prepost_exams").orderBy("updatedAt", "desc").get();
+    if (snap.empty) { $("examList").innerHTML = "還沒有考卷，按右上「＋ 新增考卷」開始。"; return; }
+    $("examList").innerHTML = snap.docs.map(d => {
+      const x = d.data(), l = links(d.id);
+      return `<div class="q"><div class="row"><div style="flex:3"><b>${escapeHtml(x.title)}</b>
+        <span class="pill">${(x.questions || []).length} 題</span> <span class="muted">代碼：${d.id}</span></div>
+        <button class="secondary" style="flex:0 0 auto" onclick="editExam('${d.id}')">編輯</button>
+        <button class="danger" style="flex:0 0 auto" onclick="deleteExam('${d.id}')">刪除</button></div>
+        ${linkHtml("前測連結（給學生）", l.pre)}${linkHtml("後測連結（給學生）", l.post)}${linkHtml("結果儀表板（教師）", l.result)}</div>`;
+    }).join("");
+  } catch (e) { $("examList").textContent = "讀取失敗：" + e.message; }
+}
+
+$("newBtn").onclick = () => {
+  editingId = null; questions = [blankQ()];
+  $("editTitle").textContent = "新增考卷"; $("exTitle").value = ""; $("exTime").value = 10;
+  $("linksBox").classList.add("hidden"); renderQs(); show("editCard");
+};
+$("cancelBtn").onclick = () => { show("listCard"); loadList(); };
+
+window.editExam = async id => {
+  const d = await db.collection("prepost_exams").doc(id).get();
+  const x = d.data(); editingId = id; questions = (x.questions || []).map(q => ({ ...q, options: { ...q.options } }));
+  $("editTitle").textContent = "編輯考卷"; $("exTitle").value = x.title; $("exTime").value = x.timeLimitMin || 0;
+  showLinks(id); renderQs(); show("editCard");
+};
+window.deleteExam = async id => {
+  if (!confirm("確定刪除這份考卷？學生將無法再作答（已交的作答紀錄會保留）。")) return;
+  await db.collection("prepost_exams").doc(id).delete(); flash("已刪除"); loadList();
+};
+
+function blankQ() { return { text: "", options: { A: "", B: "", C: "", D: "" }, answer: "A", explain: "" }; }
+
+function renderQs() {
+  $("qList").innerHTML = questions.map((q, i) => `
+    <div class="qedit">
+      <div class="row"><b style="flex:3">第 ${i + 1} 題</b>
+        <button class="secondary" style="flex:0 0 auto;padding:4px 10px" onclick="moveQ(${i},-1)">↑</button>
+        <button class="secondary" style="flex:0 0 auto;padding:4px 10px" onclick="moveQ(${i},1)">↓</button>
+        <button class="danger" style="flex:0 0 auto;padding:4px 10px" onclick="delQ(${i})">刪除</button></div>
+      <label>題目</label><textarea data-i="${i}" data-f="text">${escapeHtml(q.text)}</textarea>
+      <label>選項（勾選正解）</label>
+      <div class="opts">${["A", "B", "C", "D"].map(k => `
+        <label style="margin:0;font-weight:normal"><input type="radio" name="ans${i}" data-i="${i}" data-f="answer" value="${k}" ${q.answer === k ? "checked" : ""}> ${k}</label>
+        <input type="text" data-i="${i}" data-f="opt" data-k="${k}" value="${escapeHtml(q.options[k])}">`).join("")}</div>
+      <label>解析（後測交卷後顯示）</label><textarea data-i="${i}" data-f="explain">${escapeHtml(q.explain || "")}</textarea>
+    </div>`).join("");
+}
+$("qList").oninput = $("qList").onchange = e => {
+  const t = e.target, i = +t.dataset.i, f = t.dataset.f; if (isNaN(i) || !f) return;
+  if (f === "opt") questions[i].options[t.dataset.k] = t.value;
+  else if (f === "answer") questions[i].answer = t.value;
+  else questions[i][f] = t.value;
+};
+window.moveQ = (i, d) => { const j = i + d; if (j < 0 || j >= questions.length) return; [questions[i], questions[j]] = [questions[j], questions[i]]; renderQs(); };
+window.delQ = i => { if (confirm("刪除這一題？")) { questions.splice(i, 1); renderQs(); } };
+$("addQBtn").onclick = () => { questions.push(blankQ()); renderQs(); };
+
+$("importBtn").onclick = () => {
+  try {
+    let data = JSON.parse($("jsonBox").value);
+    if (!Array.isArray(data)) {
+      if (data.title) $("exTitle").value = data.title;
+      if (data.timeLimitMin != null) $("exTime").value = data.timeLimitMin;
+      data = data.questions;
+    }
+    if (!Array.isArray(data) || !data.length) throw new Error("找不到題目陣列");
+    questions = data.map((q, i) => {
+      const o = q.options || {};
+      const ans = String(q.answer || "").trim().toUpperCase();
+      if (!q.text || !["A", "B", "C", "D"].every(k => o[k])) throw new Error(`第 ${i + 1} 題缺少題目或 A–D 選項`);
+      if (!["A", "B", "C", "D"].includes(ans)) throw new Error(`第 ${i + 1} 題的正解必須是 A、B、C 或 D`);
+      return { text: q.text, options: { A: o.A, B: o.B, C: o.C, D: o.D }, answer: ans, explain: q.explain || "" };
+    });
+    renderQs(); flash(`已匯入 ${questions.length} 題，確認無誤後請按「儲存考卷」。`);
+  } catch (e) { flash("JSON 格式有誤：" + e.message, false); }
+};
+
+$("saveBtn").onclick = async () => {
+  const title = $("exTitle").value.trim();
+  if (!title) return flash("請填寫考卷標題", false);
+  if (!questions.length) return flash("至少需要一題", false);
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i];
+    if (!q.text.trim() || ["A", "B", "C", "D"].some(k => !String(q.options[k]).trim())) return flash(`第 ${i + 1} 題的題目或選項還沒填完`, false);
+  }
+  const data = {
+    title, timeLimitMin: Number($("exTime").value) || 0,
+    questions: questions.map((q, i) => ({ id: "q" + (i + 1), text: q.text.trim(), options: q.options, answer: q.answer, explain: (q.explain || "").trim() })),
+    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+  };
+  try {
+    if (!editingId) {
+      editingId = Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-3);
+      data.createdBy = auth.currentUser.email; data.createdAt = firebase.firestore.FieldValue.serverTimestamp();
+      await db.collection("prepost_exams").doc(editingId).set(data);
+    } else {
+      await db.collection("prepost_exams").doc(editingId).update(data);
+    }
+    flash("已儲存！下方是這份考卷的連結。"); showLinks(editingId);
+  } catch (e) { flash("儲存失敗：" + e.message + "（請確認 firestore.rules 已發布、信箱一致）", false); }
+};
+
+function showLinks(id) {
+  const l = links(id), box = $("linksBox");
+  box.innerHTML = `<h2>考卷連結</h2>${linkHtml("前測（上課前給學生）", l.pre)}${linkHtml("後測（下課前給學生）", l.post)}${linkHtml("結果儀表板（教師用）", l.result)}
+    <p class="muted">提示：把前測、後測連結貼到 QR code 產生器，就能放在投影片上讓學生掃描。</p>`;
+  box.classList.remove("hidden");
+}
+</script>
+</body>
+</html>
